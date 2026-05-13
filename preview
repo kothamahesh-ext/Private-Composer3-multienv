@@ -1,0 +1,143 @@
+Multi-Environment Terraform Structure for Private Google Cloud Composer 3
+This structure supports:
+
+dev
+
+
+stage
+
+
+prod
+
+
+using reusable Terraform modules.
+
+Final Folder Structure
+terraform/├── environments/│   ├── dev/│   │   ├── backend.tf│   │   ├── main.tf│   │   ├── terraform.tfvars│   │   ├── variables.tf│   │   ├── outputs.tf│   │   └── providers.tf│   ││   ├── stage/│   │   ├── backend.tf│   │   ├── main.tf│   │   ├── terraform.tfvars│   │   ├── variables.tf│   │   ├── outputs.tf│   │   └── providers.tf│   ││   └── prod/│       ├── backend.tf│       ├── main.tf│       ├── terraform.tfvars│       ├── variables.tf│       ├── outputs.tf│       └── providers.tf│├── modules/│   ├── network/│   │   ├── main.tf│   │   ├── variables.tf│   │   └── outputs.tf│   ││   ├── iam/│   │   ├── main.tf│   │   ├── variables.tf│   │   └── outputs.tf│   ││   └── composer/│       ├── main.tf│       ├── variables.tf│       └── outputs.tf│├── versions.tf└── README.md
+
+ROOT FILE
+versions.tf
+terraform {  required_version = ">= 1.5"  required_providers {    google = {      source  = "hashicorp/google"      version = "~> 5.30"    }    google-beta = {      source  = "hashicorp/google-beta"      version = "~> 5.30"    }  }}
+
+MODULE 1 — NETWORK MODULE
+modules/network/variables.tf
+variable "project_id" {}variable "region" {}variable "environment" {}variable "network_name" {}variable "subnet_name" {}variable "subnet_cidr" {}
+
+modules/network/main.tf
+resource "google_compute_network" "vpc" {  name                    = "${var.environment}-${var.network_name}"  auto_create_subnetworks = false}resource "google_compute_subnetwork" "subnet" {  name          = "${var.environment}-${var.subnet_name}"  region        = var.region  network       = google_compute_network.vpc.id  ip_cidr_range = var.subnet_cidr  private_ip_google_access = true}resource "google_compute_global_address" "private_ip_alloc" {  name          = "${var.environment}-private-ip-range"  purpose       = "VPC_PEERING"  address_type  = "INTERNAL"  prefix_length = 16  network       = google_compute_network.vpc.id}resource "google_service_networking_connection" "private_connection" {  network                 = google_compute_network.vpc.id  service                 = "servicenetworking.googleapis.com"  reserved_peering_ranges = [    google_compute_global_address.private_ip_alloc.name  ]}resource "google_compute_router" "router" {  name    = "${var.environment}-router"  region  = var.region  network = google_compute_network.vpc.id}resource "google_compute_router_nat" "nat" {  name                               = "${var.environment}-nat"  router                             = google_compute_router.router.name  region                             = var.region  nat_ip_allocate_option             = "AUTO_ONLY"  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"}
+
+modules/network/outputs.tf
+output "network_id" {  value = google_compute_network.vpc.id}output "subnetwork_id" {  value = google_compute_subnetwork.subnet.id}output "private_connection" {  value = google_service_networking_connection.private_connection.id}
+
+MODULE 2 — IAM MODULE
+modules/iam/variables.tf
+variable "project_id" {}variable "environment" {}
+
+modules/iam/main.tf
+resource "google_service_account" "composer_sa" {  account_id = "${var.environment}-composer-sa"}resource "google_project_iam_member" "composer_worker" {  project = var.project_id  role    = "roles/composer.worker"  member  = "serviceAccount:${google_service_account.composer_sa.email}"}resource "google_project_iam_member" "storage_admin" {  project = var.project_id  role    = "roles/storage.objectAdmin"  member  = "serviceAccount:${google_service_account.composer_sa.email}"}resource "google_project_iam_member" "log_writer" {  project = var.project_id  role    = "roles/logging.logWriter"  member  = "serviceAccount:${google_service_account.composer_sa.email}"}
+
+modules/iam/outputs.tf
+output "service_account_email" {  value = google_service_account.composer_sa.email}
+
+MODULE 3 — COMPOSER MODULE
+modules/composer/variables.tf
+variable "project_id" {}variable "region" {}variable "environment" {}variable "composer_name" {}variable "network_id" {}variable "subnetwork_id" {}variable "service_account_email" {}
+
+modules/composer/main.tf
+resource "google_composer_environment" "composer" {  provider = google-beta  name   = "${var.environment}-${var.composer_name}"  region = var.region  config {    environment_size = "ENVIRONMENT_SIZE_SMALL"    node_config {      network    = var.network_id      subnetwork = var.subnetwork_id      service_account = var.service_account_email    }    private_environment_config {      enable_private_environment = true    }    software_config {      image_version = "composer-3-airflow-2.10.5-build.17"      env_variables = {        ENVIRONMENT = var.environment      }      pypi_packages = {        pandas = ""        numpy  = ""      }    }    workloads_config {      scheduler {        cpu        = 1        memory_gb  = 2        storage_gb = 1        count      = 1      }      web_server {        cpu        = 1        memory_gb  = 2        storage_gb = 1      }      worker {        cpu        = 2        memory_gb  = 4        storage_gb = 10        min_count  = 1        max_count  = 3      }    }  }}
+
+modules/composer/outputs.tf
+output "airflow_uri" {  value = google_composer_environment.composer.config[0].airflow_uri}output "gcs_bucket" {  value = google_composer_environment.composer.config[0].dag_gcs_prefix}
+
+ENVIRONMENT CONFIGURATION
+environments/dev/providers.tf
+provider "google" {  project = var.project_id  region  = var.region}provider "google-beta" {  project = var.project_id  region  = var.region}
+
+environments/dev/variables.tf
+variable "project_id" {}variable "region" {}
+
+environments/dev/backend.tf
+terraform {  backend "gcs" {    bucket = "tf-state-dev-bucket"    prefix = "composer/dev"  }}
+
+environments/dev/terraform.tfvars
+project_id = "your-dev-project"region     = "us-central1"
+
+environments/dev/main.tf
+module "network" {  source = "../../modules/network"  project_id  = var.project_id  region      = var.region  environment = "dev"  network_name = "composer-vpc"  subnet_name  = "composer-subnet"  subnet_cidr  = "10.10.0.0/24"}module "iam" {  source = "../../modules/iam"  project_id  = var.project_id  environment = "dev"}module "composer" {  source = "../../modules/composer"  project_id = var.project_id  region     = var.region  environment = "dev"  composer_name = "composer3"  network_id = module.network.network_id  subnetwork_id = module.network.subnetwork_id  service_account_email = module.iam.service_account_email  depends_on = [    module.network  ]}
+
+environments/dev/outputs.tf
+output "airflow_uri" {  value = module.composer.airflow_uri}
+
+STAGE ENVIRONMENT
+Copy dev folder:
+cp -R dev stage
+Change:
+environment = "stage"
+and CIDR:
+10.20.0.0/24
+
+PROD ENVIRONMENT
+Copy again:
+cp -R dev prod
+Change:
+environment = "prod"
+and CIDR:
+10.30.0.0/24
+
+Deployment Commands
+
+Deploy DEV
+cd environments/devterraform initterraform planterraform apply
+
+Deploy STAGE
+cd environments/stageterraform initterraform apply
+
+Deploy PROD
+cd environments/prodterraform initterraform apply
+
+Recommended Enterprise Enhancements
+Add these later:
+
+1. Separate GCP Projects
+dev-projectstage-projectprod-project
+
+2. Shared VPC
+Use:
+google_compute_shared_vpc_host_project
+
+3. CMEK Encryption
+Add KMS module.
+
+4. CI/CD
+Recommended:
+
+
+GitHub Actions
+
+
+GitLab CI
+
+
+Cloud Build
+
+
+
+5. Terraform Validation
+Use:
+terraform fmtterraform validatetflinttfsec
+
+Recommended Production Scaling
+For PROD:
+environment_size = "ENVIRONMENT_SIZE_MEDIUM"
+Workers:
+min_count = 3max_count = 10
+
+Recommended Additional Modules
+You can later add:
+modules/ ├── kms/ ├── monitoring/ ├── dns/ ├── secrets/ ├── artifact-registry/ ├── logging/ └── vpc-sc/
+
+Recommended Git Branch Strategy
+main      → productiondevelop   → devrelease/* → stage
+
+Enterprise Terraform Workflow
+Developer   ↓Git PR   ↓CI Validation   ↓Terraform Plan   ↓Approval   ↓Terraform Apply
